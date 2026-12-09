@@ -1,482 +1,720 @@
-import crypto from "node:crypto";
-import { EventEmitter } from "node:events";
-import { readJson, writeJson } from "./store.js";
-import { DEFAULT_QUESTIONS } from "./defaultQuestions.js";
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
 
-/**
- * Live quiz engine. One game runs at a time and every student sees the same
- * question at the same moment, controlled by the admin.
- *
- * Emits on `events`:
- *   "change"  - phase changed; push to everyone immediately
- *   "soft"    - minor change (player joined/answered); push throttled
- *   "kick"    - a player was removed, payload = playerId
- */
-export const events = new EventEmitter();
+const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 
-export const LIMITS = {
-  maxPlayers: Number(process.env.MAX_PLAYERS) || 1000,
-  maxQuestions: 200,
+const QUESTIONS_FILE = path.join(DATA_DIR, "questions.json");
+const PLAYERS_FILE = path.join(DATA_DIR, "players.json");
+const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+
+const BASE_POINTS = 500;
+
+const LIMITS = {
+  question: 1000,
+  option: 300,
+  explanation: 2000,
+  category: 100,
+  difficulty: 30,
+  options: 8
 };
 
-const BASE_POINTS = 500;   // for any correct answer
-const SPEED_POINTS = 500;  // extra for answering quickly
-const DIFFICULTIES = ["Easy", "Medium", "Hard"];
-
-/* ------------------------------------------------------------------ */
-/* Question bank (editable by admin, persisted to disk)                */
-/* ------------------------------------------------------------------ */
-
-const clean = (v) =>
-  String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-
-export function sanitizeQuestion(input) {
-  if (!input || typeof input !== "object") return { error: "Invalid question." };
-
-  const question = clean(input.question);
-  if (question.length < 5) return { error: "Question must be at least 5 characters." };
-  if (question.length > 500) return { error: "Question must be 500 characters or fewer." };
-
-  if (!Array.isArray(input.options)) return { error: "Options are required." };
-  const options = input.options.map(clean);
-  if (options.length < 2 || options.length > 6) return { error: "A question needs 2 to 6 options." };
-  if (options.some((o) => !o)) return { error: "Options cannot be empty." };
-  if (options.some((o) => o.length > 200)) return { error: "Each option must be 200 characters or fewer." };
-  if (new Set(options.map((o) => o.toLowerCase())).size !== options.length)
-    return { error: "Options must be different from each other." };
-
-  if (input.answer === null || input.answer === undefined || input.answer === "")
-    return { error: "Choose the correct answer." };
-  const answer = Number(input.answer);
-  if (!Number.isInteger(answer) || answer < 0 || answer >= options.length)
-    return { error: "The correct answer must be one of the options." };
-
-  const explanation = clean(input.explanation);
-  if (explanation.length > 600) return { error: "Explanation must be 600 characters or fewer." };
-
-  const category = clean(input.category) || "General";
-  if (category.length > 40) return { error: "Category must be 40 characters or fewer." };
-
-  const difficulty = DIFFICULTIES.includes(input.difficulty) ? input.difficulty : "Easy";
-
-  const rawTime = input.timeLimit === undefined || input.timeLimit === "" ? 20 : Number(input.timeLimit);
-  if (!Number.isInteger(rawTime) || rawTime < 5 || rawTime > 300)
-    return { error: "Time limit must be a whole number from 5 to 300 seconds." };
-
-  return { value: { question, options, answer, explanation, category, difficulty, timeLimit: rawTime } };
+function ensureDataDir() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const newQuestionId = () => "q_" + crypto.randomBytes(5).toString("hex");
+function readJson(file, fallback) {
+  ensureDataDir();
 
-function loadQuestions() {
-  const stored = readJson("questions.json", null);
-  if (Array.isArray(stored)) {
-    const valid = [];
-    for (const q of stored) {
-      const r = sanitizeQuestion(q);
-      if (r.value) valid.push({ id: typeof q.id === "string" && q.id ? q.id : newQuestionId(), ...r.value });
+  try {
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, JSON.stringify(fallback, null, 2));
+      return fallback;
     }
-    return valid;
+
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    console.error(`Error reading ${file}:`, error);
+    return fallback;
   }
-  const seeded = DEFAULT_QUESTIONS.map((q, i) => ({ id: `q${i + 1}`, ...sanitizeQuestion(q).value }));
-  writeJson("questions.json", seeded);
-  return seeded;
 }
 
-let questions = loadQuestions();
-const saveQuestions = () => writeJson("questions.json", questions);
-
-export const getQuestions = () => questions.map((q) => ({ ...q, options: [...q.options] }));
-
-export function addQuestion(input) {
-  if (questions.length >= LIMITS.maxQuestions) return { status: 400, error: `Limit of ${LIMITS.maxQuestions} questions reached.` };
-  const r = sanitizeQuestion(input);
-  if (r.error) return { status: 400, error: r.error };
-  const q = { id: newQuestionId(), ...r.value };
-  questions.push(q);
-  saveQuestions();
-  return { question: q };
+function writeJson(file, data) {
+  ensureDataDir();
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }
 
-export function updateQuestion(id, input) {
-  const i = questions.findIndex((q) => q.id === id);
-  if (i < 0) return { status: 404, error: "Question not found." };
-  const r = sanitizeQuestion(input);
-  if (r.error) return { status: 400, error: r.error };
-  questions[i] = { id, ...r.value };
-  saveQuestions();
-  return { question: questions[i] };
+function makeId() {
+  return crypto.randomUUID();
 }
 
-export function deleteQuestion(id) {
-  const i = questions.findIndex((q) => q.id === id);
-  if (i < 0) return { status: 404, error: "Question not found." };
-  questions.splice(i, 1);
-  saveQuestions();
-  return { ok: true };
+function cleanString(value, maxLength) {
+  return String(value ?? "").trim().slice(0, maxLength);
 }
 
-export function reorderQuestions(ids) {
-  if (!Array.isArray(ids) || ids.length !== questions.length ||
-      new Set(ids).size !== ids.length || !ids.every((id) => questions.some((q) => q.id === id)))
-    return { status: 400, error: "Invalid question order." };
-  questions = ids.map((id) => questions.find((q) => q.id === id));
-  saveQuestions();
-  return { ok: true };
-}
+function sanitizeQuestion(input) {
+  const question = cleanString(input.question, LIMITS.question);
 
-export function importQuestions(list, replace) {
-  if (!Array.isArray(list) || list.length === 0) return { status: 400, error: "Provide a non-empty list of questions." };
-  const next = [];
-  for (let i = 0; i < list.length; i++) {
-    const r = sanitizeQuestion(list[i]);
-    if (r.error) return { status: 400, error: `Question ${i + 1}: ${r.error}` };
-    next.push({ id: newQuestionId(), ...r.value });
+  const options = Array.isArray(input.options)
+    ? input.options
+        .slice(0, LIMITS.options)
+        .map(option => cleanString(option, LIMITS.option))
+    : [];
+
+  const answer = Number(input.answer);
+
+  if (!question) {
+    throw new Error("Question is required");
   }
-  const merged = replace ? next : [...questions, ...next];
-  if (merged.length > LIMITS.maxQuestions) return { status: 400, error: `Limit of ${LIMITS.maxQuestions} questions exceeded.` };
-  questions = merged;
-  saveQuestions();
-  return { ok: true, count: next.length };
-}
 
-/* ------------------------------------------------------------------ */
-/* Settings                                                            */
-/* ------------------------------------------------------------------ */
-
-const settings = { autoReveal: true, ...(readJson("settings.json", {}) || {}) };
-settings.autoReveal = settings.autoReveal !== false;
-
-export const getSettings = () => ({ ...settings });
-export function updateSettings(patch) {
-  if (typeof patch?.autoReveal === "boolean") settings.autoReveal = patch.autoReveal;
-  writeJson("settings.json", settings);
-  events.emit("change");
-  maybeAutoReveal();
-  return getSettings();
-}
-
-/* ------------------------------------------------------------------ */
-/* Players                                                             */
-/* ------------------------------------------------------------------ */
-
-const players = new Map(); // id -> player
-let rankVersion = 0;
-let rankCache = { version: -1, map: new Map(), sorted: [] };
-
-const bumpRanks = () => { rankVersion++; };
-
-const compare = (a, b) =>
-  b.score - a.score || b.correct - a.correct || a.timeMs - b.timeMs || a.name.localeCompare(b.name);
-
-function ranks() {
-  if (rankCache.version !== rankVersion) {
-    const sorted = [...players.values()].sort(compare);
-    const map = new Map();
-    sorted.forEach((p, i) => map.set(p.id, i + 1));
-    rankCache = { version: rankVersion, map, sorted };
+  if (options.length < 2) {
+    throw new Error("At least two options are required");
   }
-  return rankCache;
-}
 
-const onlineCount = () => { let n = 0; for (const p of players.values()) if (p.conns > 0) n++; return n; };
-
-export const hasPlayer = (id) => players.has(id);
-
-export function joinPlayer(rawName, existingId) {
-  if (existingId && players.has(existingId)) return { player: players.get(existingId) };
-
-  const name = clean(rawName);
-  if (name.length < 2) return { status: 400, error: "Enter a name with at least 2 characters." };
-  if (name.length > 30) return { status: 400, error: "Name must be 30 characters or fewer." };
-
-  const dup = [...players.values()].find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (dup) {
-    // Allow a student whose phone refreshed or lost its saved session to reclaim an offline name.
-    if (dup.conns === 0) return { player: dup };
-    return { status: 409, error: "That name is already in use. Add your surname or a number." };
+  if (options.some(option => !option)) {
+    throw new Error("Options cannot be empty");
   }
-  if (players.size >= LIMITS.maxPlayers) return { status: 503, error: "This game is full." };
 
-  const player = {
-    id: crypto.randomBytes(16).toString("hex"),
-    name, score: 0, correct: 0, timeMs: 0, answers: {}, conns: 0, joinedAt: Date.now(),
+  if (
+    !Number.isInteger(answer) ||
+    answer < 0 ||
+    answer >= options.length
+  ) {
+    throw new Error("Invalid correct answer");
+  }
+
+  return {
+    id: input.id || makeId(),
+    question,
+    options,
+    answer,
+    explanation: cleanString(input.explanation, LIMITS.explanation),
+    category: cleanString(input.category || "General", LIMITS.category),
+    difficulty: cleanString(input.difficulty || "Easy", LIMITS.difficulty)
   };
-  players.set(player.id, player);
-  bumpRanks();
-  events.emit("soft");
-  return { player };
 }
 
-export function removePlayer(id) {
-  if (!players.delete(id)) return false;
-  bumpRanks();
-  events.emit("kick", id);
-  events.emit("soft");
-  maybeAutoReveal();
-  return true;
+function getQuestions() {
+  return readJson(QUESTIONS_FILE, []);
 }
 
-/** Called by the stream layer as browser connections open/close. */
-export function touchConn(id, delta) {
-  const p = players.get(id);
-  if (!p) return;
-  p.conns = Math.max(0, p.conns + delta);
-  events.emit("soft");
-  maybeAutoReveal();
+function saveQuestions(questions) {
+  writeJson(QUESTIONS_FILE, questions);
 }
 
-/* ------------------------------------------------------------------ */
-/* Game state machine: lobby -> question <-> reveal -> finished        */
-/* ------------------------------------------------------------------ */
+function getPlayers() {
+  return readJson(PLAYERS_FILE, []);
+}
+
+function savePlayers(players) {
+  writeJson(PLAYERS_FILE, players);
+}
+
+function getSettings() {
+  return readJson(SETTINGS_FILE, {
+    autoReveal: true
+  });
+}
+
+function saveSettings(settings) {
+  writeJson(SETTINGS_FILE, settings);
+}
+
+let questions = getQuestions();
+let players = getPlayers();
+let settings = getSettings();
+
+let io = null;
 
 const game = {
-  id: 1,
-  phase: "lobby",
-  questions: [],   // snapshot taken at start; edits don't affect a running game
-  index: -1,
+  status: "waiting",
+  currentIndex: -1,
+  questionOpen: false,
   startedAt: 0,
-  endsAt: 0,
-  counts: [],
-  timer: null,
+  answers: {},
+  revealed: false,
+  finishedAt: null
 };
 
-const clearTimer = () => { if (game.timer) { clearTimeout(game.timer); game.timer = null; } };
-
-function openQuestion(i) {
-  clearTimer();
-  game.index = i;
-  game.phase = "question";
-  const q = game.questions[i];
-  game.startedAt = Date.now();
-  game.endsAt = game.startedAt + q.timeLimit * 1000;
-  game.counts = new Array(q.options.length).fill(0);
-  game.timer = setTimeout(() => {
-    if (game.phase === "question" && game.index === i) { closeQuestion(); events.emit("change"); }
-  }, q.timeLimit * 1000 + 100);
-  events.emit("change");
-}
-
-/** Scores the open question and moves to the reveal phase. Does not emit. */
-function closeQuestion() {
-  if (game.phase !== "question") return;
-  clearTimer();
-  const q = game.questions[game.index];
-  const limitMs = q.timeLimit * 1000;
-  game.counts = new Array(q.options.length).fill(0);
-  for (const p of players.values()) {
-    const a = p.answers[game.index];
-    if (!a) continue;
-    game.counts[a.choice]++;
-    if (a.choice === q.answer) {
-      const speed = 1 - Math.min(a.elapsed, limitMs) / limitMs;
-      a.points = BASE_POINTS + Math.round(SPEED_POINTS * speed);
-      p.score += a.points;
-      p.correct += 1;
-      p.timeMs += a.elapsed;
-    } else {
-      a.points = 0;
-    }
+function emit(event, data) {
+  if (io) {
+    io.emit(event, data);
   }
-  game.phase = "reveal";
-  bumpRanks();
 }
 
-function archiveGame() {
-  const { sorted } = ranks();
-  const history = readJson("results.json", []) || [];
-  history.push({
-    gameId: game.id,
-    finishedAt: new Date().toISOString(),
-    questionCount: game.questions.length,
-    players: sorted.map((p, i) => ({ rank: i + 1, name: p.name, score: p.score, correct: p.correct })),
+function getOnlinePlayers() {
+  return players.filter(player => player.online);
+}
+
+function getLeaderboard() {
+  return [...players]
+    .sort((a, b) => {
+      if (b.points !== a.points) {
+        return b.points - a.points;
+      }
+
+      return a.timeMs - b.timeMs;
+    })
+    .map((player, index) => ({
+      rank: index + 1,
+      id: player.id,
+      name: player.name,
+      points: player.points,
+      answered: player.answered,
+      online: player.online
+    }));
+}
+
+function getCurrentQuestion() {
+  if (
+    game.currentIndex < 0 ||
+    game.currentIndex >= questions.length
+  ) {
+    return null;
+  }
+
+  return questions[game.currentIndex];
+}
+
+function commonState() {
+  const question = getCurrentQuestion();
+
+  return {
+    status: game.status,
+    questionOpen: game.questionOpen,
+    revealed: game.revealed,
+
+    question: question
+      ? {
+          index: game.currentIndex,
+          category: question.category,
+          difficulty: question.difficulty,
+          text: question.question,
+          options: question.options
+        }
+      : null,
+
+    leaderboard: getLeaderboard(),
+
+    totalQuestions: questions.length,
+    currentQuestionNumber:
+      game.currentIndex >= 0 ? game.currentIndex + 1 : 0,
+
+    answeredCount: Object.keys(game.answers).length,
+    totalPlayers: getOnlinePlayers().length
+  };
+}
+
+function adminState() {
+  const question = getCurrentQuestion();
+
+  return {
+    ...commonState(),
+
+    question: question
+      ? {
+          ...commonState().question,
+          answer: question.answer,
+          explanation: question.explanation
+        }
+      : null,
+
+    answers: Object.entries(game.answers).map(([playerId, answer]) => {
+      const player = players.find(p => p.id === playerId);
+
+      return {
+        playerId,
+        playerName: player?.name || "Unknown",
+        selectedAnswer: answer.selectedAnswer,
+        correct: answer.correct,
+        points: answer.points
+      };
+    }),
+
+    settings,
+    questions: questions.map((question, index) => ({
+      id: question.id,
+      index,
+      question: question.question,
+      category: question.category,
+      difficulty: question.difficulty,
+      options: question.options,
+      answer: question.answer,
+      explanation: question.explanation
+    }))
+  };
+}
+
+function emitState() {
+  emit("change", commonState());
+  emit("leaderboard", getLeaderboard());
+}
+
+function emitAdminState() {
+  emit("admin-change", adminState());
+}
+
+function resetGame() {
+  game.status = "waiting";
+  game.currentIndex = -1;
+  game.questionOpen = false;
+  game.startedAt = 0;
+  game.answers = {};
+  game.revealed = false;
+  game.finishedAt = null;
+
+  players = players.map(player => ({
+    ...player,
+    points: 0,
+    answered: 0,
+    timeMs: 0,
+    online: player.online
+  }));
+
+  savePlayers(players);
+
+  emitState();
+  emitAdminState();
+}
+
+function addPlayer(name, socketId) {
+  const cleanName = cleanString(name, 40);
+
+  if (!cleanName) {
+    throw new Error("Player name is required");
+  }
+
+  let player = players.find(
+    p => p.name.toLowerCase() === cleanName.toLowerCase()
+  );
+
+  if (player) {
+    player.online = true;
+    player.socketId = socketId;
+  } else {
+    player = {
+      id: makeId(),
+      name: cleanName,
+      socketId,
+      points: 0,
+      answered: 0,
+      timeMs: 0,
+      online: true
+    };
+
+    players.push(player);
+  }
+
+  savePlayers(players);
+
+  emitState();
+  emitAdminState();
+
+  return player;
+}
+
+function disconnectPlayer(socketId) {
+  const player = players.find(p => p.socketId === socketId);
+
+  if (!player) return;
+
+  player.online = false;
+  player.socketId = null;
+
+  savePlayers(players);
+
+  emitState();
+  emitAdminState();
+}
+
+function openQuestion(index) {
+  if (index < 0 || index >= questions.length) {
+    throw new Error("Invalid question index");
+  }
+
+  game.currentIndex = index;
+  game.questionOpen = true;
+  game.startedAt = Date.now();
+  game.answers = {};
+  game.revealed = false;
+  game.status = "playing";
+
+  emitState();
+  emitAdminState();
+}
+
+function closeQuestion() {
+  if (!game.questionOpen) return;
+
+  const question = getCurrentQuestion();
+
+  if (!question) return;
+
+  game.questionOpen = false;
+
+  for (const [playerId, answer] of Object.entries(game.answers)) {
+    const player = players.find(p => p.id === playerId);
+
+    if (!player) continue;
+
+    if (answer.correct) {
+      answer.points = BASE_POINTS;
+      player.points += BASE_POINTS;
+    } else {
+      answer.points = 0;
+    }
+
+    player.answered += 1;
+    player.timeMs += answer.elapsed;
+  }
+
+  savePlayers(players);
+
+  game.revealed = true;
+
+  emit("answer-reveal", {
+    correctAnswer: question.answer,
+    explanation: question.explanation,
+    answers: game.answers
   });
-  writeJson("results.json", history.slice(-50));
+
+  emitState();
+  emitAdminState();
 }
 
 function maybeAutoReveal() {
-  if (!settings.autoReveal || game.phase !== "question") return;
-  const online = [...players.values()].filter((p) => p.conns > 0);
-  if (online.length > 0 && online.every((p) => p.answers[game.index])) {
+  if (!settings.autoReveal) return;
+
+  if (!game.questionOpen) return;
+
+  const onlinePlayers = getOnlinePlayers();
+
+  if (onlinePlayers.length === 0) return;
+
+  const allAnswered = onlinePlayers.every(
+    player => Boolean(game.answers[player.id])
+  );
+
+  if (allAnswered) {
     closeQuestion();
-    events.emit("change");
   }
 }
 
-export function startGame() {
-  if (game.phase !== "lobby") return { status: 409, error: "A game is already running. Reset it first." };
-  if (questions.length === 0) return { status: 400, error: "Add at least one question before starting." };
-  game.questions = getQuestions();
-  for (const p of players.values()) p.answers = {};
-  openQuestion(0);
-  return { ok: true };
-}
-
-export function revealNow() {
-  if (game.phase !== "question") return { status: 409, error: "No question is open." };
-  closeQuestion();
-  events.emit("change");
-  return { ok: true };
-}
-
-export function nextQuestion() {
-  if (game.phase !== "reveal") return { status: 409, error: "Reveal the answer before moving on." };
-  if (game.index + 1 < game.questions.length) openQuestion(game.index + 1);
-  else finishGame();
-  return { ok: true };
-}
-
-export function finishGame() {
-  if (game.phase !== "question" && game.phase !== "reveal") return { status: 409, error: "No game is running." };
-  if (game.phase === "question") closeQuestion();
-  clearTimer();
-  game.phase = "finished";
-  bumpRanks();
-  archiveGame();
-  events.emit("change");
-  return { ok: true };
-}
-
-export function resetGame({ clearPlayers = false } = {}) {
-  clearTimer();
-  game.id += 1;
-  game.phase = "lobby";
-  game.questions = [];
-  game.index = -1;
-  game.counts = [];
-  if (clearPlayers) {
-    for (const id of [...players.keys()]) { players.delete(id); events.emit("kick", id); }
-  } else {
-    for (const p of players.values()) { p.score = 0; p.correct = 0; p.timeMs = 0; p.answers = {}; }
+function submitAnswer(playerId, selectedAnswer) {
+  if (!game.questionOpen) {
+    throw new Error("Question is not open");
   }
-  bumpRanks();
-  events.emit("change");
-  return { ok: true };
-}
 
-export function submitAnswer(playerId, questionIndex, choice) {
-  const p = players.get(playerId);
-  if (!p) return { status: 404, error: "You are not in this game. Rejoin and try again." };
-  if (game.phase !== "question") return { status: 409, error: "No question is open right now." };
-  if (questionIndex !== game.index) return { status: 409, error: "That question has already closed." };
-  const now = Date.now();
-  if (now > game.endsAt + 750) return { status: 409, error: "Time is up for this question." };
-  const q = game.questions[game.index];
-  if (!Number.isInteger(choice) || choice < 0 || choice >= q.options.length)
-    return { status: 400, error: "Invalid answer." };
-  if (p.answers[game.index]) return { status: 409, error: "You already answered this question." };
+  const player = players.find(p => p.id === playerId);
 
-  p.answers[game.index] = { choice, elapsed: Math.min(Math.max(now - game.startedAt, 0), q.timeLimit * 1000) };
-  events.emit("soft");
+  if (!player) {
+    throw new Error("Player not found");
+  }
+
+  if (game.answers[playerId]) {
+    throw new Error("You have already answered this question");
+  }
+
+  const question = getCurrentQuestion();
+
+  if (!question) {
+    throw new Error("No active question");
+  }
+
+  const selected = Number(selectedAnswer);
+
+  if (
+    !Number.isInteger(selected) ||
+    selected < 0 ||
+    selected >= question.options.length
+  ) {
+    throw new Error("Invalid option selected");
+  }
+
+  const correct = selected === question.answer;
+
+  const elapsed = Math.max(Date.now() - game.startedAt, 0);
+
+  game.answers[playerId] = {
+    selectedAnswer: selected,
+    correct,
+    points: 0,
+    elapsed
+  };
+
+  emit("player-answered", {
+    playerId,
+    playerName: player.name
+  });
+
+  emitState();
+  emitAdminState();
+
   maybeAutoReveal();
-  return { ok: true };
-}
 
-/* ------------------------------------------------------------------ */
-/* State snapshots sent to clients                                     */
-/* ------------------------------------------------------------------ */
-
-const currentQuestion = () =>
-  game.phase === "question" || game.phase === "reveal" ? game.questions[game.index] : null;
-
-/** Fields identical for every student. Never includes the answer while a question is open. */
-export function commonState() {
-  const q = currentQuestion();
-  const { sorted } = ranks();
-  const base = {
-    serverNow: Date.now(),
-    phase: game.phase,
-    gameId: game.id,
-    totalQuestions: game.phase === "lobby" ? questions.length : game.questions.length,
-    playersJoined: players.size,
-    playersOnline: onlineCount(),
-    leaderboard: sorted.slice(0, 20).map((p, i) => ({ rank: i + 1, name: p.name, score: p.score, correct: p.correct })),
+  return {
+    success: true,
+    correct: game.revealed ? correct : undefined
   };
-  if (q) {
-    base.question = {
-      index: game.index, category: q.category, difficulty: q.difficulty, text: q.question,
-      options: q.options, timeLimit: q.timeLimit, startedAt: game.startedAt, endsAt: game.endsAt,
-    };
-    if (game.phase === "reveal") base.reveal = { answer: q.answer, explanation: q.explanation, counts: game.counts };
-  }
-  return base;
 }
 
-export function studentState(playerId, base = commonState()) {
-  const p = players.get(playerId);
-  if (!p) return { ...base, joined: false };
-  const a = base.question ? p.answers[base.question.index] : undefined;
-  const out = {
-    ...base,
-    joined: true,
-    me: { name: p.name, score: p.score, correct: p.correct, rank: ranks().map.get(p.id) },
-    myAnswer: a ? a.choice : null,
+function nextQuestion() {
+  if (game.questionOpen) {
+    closeQuestion();
+  }
+
+  const nextIndex = game.currentIndex + 1;
+
+  if (nextIndex >= questions.length) {
+    finishGame();
+    return;
+  }
+
+  openQuestion(nextIndex);
+}
+
+function finishGame() {
+  game.questionOpen = false;
+  game.status = "finished";
+  game.finishedAt = Date.now();
+  game.revealed = true;
+
+  emit("game-finished", {
+    leaderboard: getLeaderboard()
+  });
+
+  emitState();
+  emitAdminState();
+}
+
+function startGame() {
+  if (questions.length === 0) {
+    throw new Error("Add questions before starting the game");
+  }
+
+  resetGame();
+  openQuestion(0);
+}
+
+function setSettings(newSettings) {
+  settings = {
+    ...settings,
+    ...newSettings
   };
-  if (base.phase === "reveal") {
-    const q = currentQuestion();
-    out.myResult = a ? { correct: a.choice === q.answer, points: a.points || 0 } : { correct: false, points: 0, missed: true };
-  }
-  return out;
+
+  saveSettings(settings);
+
+  emitAdminState();
 }
 
-export function adminState() {
-  const q = currentQuestion();
-  const base = commonState();
-  const { map } = ranks();
-  const idx = game.index;
+function addQuestion(input) {
+  const question = sanitizeQuestion(input);
 
-  let liveCounts = null;
-  let answered = 0;
-  if (q) {
-    liveCounts = new Array(q.options.length).fill(0);
-    for (const p of players.values()) {
-      const a = p.answers[idx];
-      if (a) { liveCounts[a.choice]++; answered++; }
+  questions.push(question);
+  saveQuestions(questions);
+
+  emitAdminState();
+
+  return question;
+}
+
+function updateQuestion(id, input) {
+  const index = questions.findIndex(q => q.id === id);
+
+  if (index === -1) {
+    throw new Error("Question not found");
+  }
+
+  questions[index] = sanitizeQuestion({
+    ...input,
+    id
+  });
+
+  saveQuestions(questions);
+
+  emitAdminState();
+
+  return questions[index];
+}
+
+function deleteQuestion(id) {
+  questions = questions.filter(q => q.id !== id);
+
+  saveQuestions(questions);
+
+  emitAdminState();
+}
+
+function reorderQuestions(order) {
+  if (!Array.isArray(order)) {
+    throw new Error("Invalid question order");
+  }
+
+  const reordered = [];
+
+  for (const id of order) {
+    const question = questions.find(q => q.id === id);
+
+    if (question) {
+      reordered.push(question);
     }
   }
-  if (q) {
-    base.question.answer = q.answer;
-    base.question.explanation = q.explanation;
+
+  for (const question of questions) {
+    if (!reordered.some(q => q.id === question.id)) {
+      reordered.push(question);
+    }
   }
+
+  questions = reordered;
+
+  saveQuestions(questions);
+
+  emitAdminState();
+}
+
+function importQuestions(input) {
+  if (!Array.isArray(input)) {
+    throw new Error("Questions must be an array");
+  }
+
+  const imported = input.map(sanitizeQuestion);
+
+  questions.push(...imported);
+
+  saveQuestions(questions);
+
+  emitAdminState();
+
+  return imported.length;
+}
+
+function replaceQuestions(input) {
+  if (!Array.isArray(input)) {
+    throw new Error("Questions must be an array");
+  }
+
+  questions = input.map(sanitizeQuestion);
+
+  saveQuestions(questions);
+
+  emitAdminState();
+
+  return questions.length;
+}
+
+function exportQuestions() {
+  return questions;
+}
+
+function removePlayer(playerId) {
+  players = players.filter(p => p.id !== playerId);
+
+  delete game.answers[playerId];
+
+  savePlayers(players);
+
+  emitState();
+  emitAdminState();
+}
+
+function clearPlayers() {
+  players = [];
+
+  savePlayers(players);
+
+  game.answers = {};
+
+  emitState();
+  emitAdminState();
+}
+
+function exportResultsCsv() {
+  const leaderboard = getLeaderboard();
+
+  const headers = [
+    "Rank",
+    "Name",
+    "Points",
+    "Answered",
+    "Online"
+  ];
+
+  const rows = leaderboard.map(player => [
+    player.rank,
+    player.name,
+    player.points,
+    player.answered,
+    player.online ? "Yes" : "No"
+  ]);
+
+  return [
+    headers.join(","),
+    ...rows.map(row =>
+      row.map(value =>
+        `"${String(value).replaceAll('"', '""')}"`
+      ).join(",")
+    )
+  ].join("\n");
+}
+
+function getPlayerState(playerId) {
+  const player = players.find(p => p.id === playerId);
+
+  if (!player) {
+    return null;
+  }
+
   return {
-    ...base,
-    settings: getSettings(),
-    bankSize: questions.length,
-    answered,
-    liveCounts,
-    players: [...players.values()]
-      .sort(compare)
-      .map((p) => ({
-        id: p.id, name: p.name, online: p.conns > 0, score: p.score, correct: p.correct, rank: map.get(p.id),
-        answered: q ? Boolean(p.answers[idx]) : false,
-      })),
+    player,
+    ...commonState(),
+
+    hasAnswered: Boolean(game.answers[playerId]),
+
+    selectedAnswer: game.answers[playerId]?.selectedAnswer ?? null
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* CSV export                                                          */
-/* ------------------------------------------------------------------ */
+function initialize(socketServer) {
+  io = socketServer;
 
-const csvCell = (v) => {
-  let s = String(v ?? "");
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // neutralise spreadsheet formulas
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-};
+  return {
+    getState: commonState,
+    getAdminState: adminState,
 
-export function exportCsv() {
-  const qs = game.questions;
-  const head = ["Rank", "Name", "Score", "Correct", ...qs.map((_, i) => `Q${i + 1}`)];
-  const rows = [head];
-  const { sorted } = ranks();
-  sorted.forEach((p, i) => {
-    rows.push([
-      i + 1, p.name, p.score, p.correct,
-      ...qs.map((q, qi) => {
-        const a = p.answers[qi];
-        if (!a) return "No answer";
-        return `${String.fromCharCode(65 + a.choice)} (${a.choice === q.answer ? "correct" : "wrong"})`;
-      }),
-    ]);
-  });
-  return "\ufeff" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+    addPlayer,
+    disconnectPlayer,
+    submitAnswer,
+
+    startGame,
+    openQuestion,
+    closeQuestion,
+    nextQuestion,
+    finishGame,
+    resetGame,
+
+    setSettings,
+
+    addQuestion,
+    updateQuestion,
+    deleteQuestion,
+    reorderQuestions,
+    importQuestions,
+    replaceQuestions,
+    exportQuestions,
+
+    removePlayer,
+    clearPlayers,
+
+    getLeaderboard,
+    getPlayerState,
+    exportResultsCsv
+  };
 }
+
+export {
+  initialize,
+  commonState,
+  adminState,
+  getLeaderboard
+};
